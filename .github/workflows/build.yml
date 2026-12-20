@@ -1,0 +1,402 @@
+name: Build APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Create project and add code
+        run: |
+          flutter create --org com.example --project-name voice_screen --platforms=android app
+          cd app
+          cat > pubspec.yaml << 'EOF'
+          name: voice_screen
+          description: Turn the screen on/off with your voice.
+          publish_to: 'none'
+          version: 1.0.0+1
+          environment:
+            sdk: '>=3.0.0 <4.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+            permission_handler: ^11.3.1
+          flutter:
+            uses-material-design: true
+          EOF
+          cat > lib/main.dart << 'EOF'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:permission_handler/permission_handler.dart';
+
+          void main() => runApp(const VoiceScreenApp());
+
+          class VoiceScreenApp extends StatelessWidget {
+            const VoiceScreenApp({super.key});
+            @override
+            Widget build(BuildContext context) => MaterialApp(
+                  title: 'Voice Screen',
+                  theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
+                  home: const HomePage(),
+                );
+          }
+
+          class HomePage extends StatefulWidget {
+            const HomePage({super.key});
+            @override
+            State<HomePage> createState() => _HomePageState();
+          }
+
+          class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+            static const _ch = MethodChannel('voice_screen');
+            final _keyCtrl = TextEditingController();
+            bool _listening = false;
+            bool _a11y = false;
+            String _status = 'Stopped';
+
+            @override
+            void initState() {
+              super.initState();
+              WidgetsBinding.instance.addObserver(this);
+              _refresh();
+            }
+
+            @override
+            void dispose() {
+              WidgetsBinding.instance.removeObserver(this);
+              _keyCtrl.dispose();
+              super.dispose();
+            }
+
+            @override
+            void didChangeAppLifecycleState(AppLifecycleState state) {
+              if (state == AppLifecycleState.resumed) _refresh();
+            }
+
+            Future<void> _refresh() async {
+              final ok = await _ch.invokeMethod<bool>('accessibilityEnabled') ?? false;
+              if (mounted) setState(() => _a11y = ok);
+            }
+
+            Future<void> _start() async {
+              final key = _keyCtrl.text.trim();
+              if (key.isEmpty) {
+                setState(() => _status = 'Enter your Picovoice AccessKey first');
+                return;
+              }
+              final mic = await Permission.microphone.request();
+              await Permission.notification.request();
+              if (!mic.isGranted) {
+                setState(() => _status = 'Microphone permission is required');
+                return;
+              }
+              await _ch.invokeMethod('start', {'key': key});
+              setState(() {
+                _listening = true;
+                _status = 'Listening';
+              });
+            }
+
+            Future<void> _stop() async {
+              await _ch.invokeMethod('stop');
+              setState(() {
+                _listening = false;
+                _status = 'Stopped';
+              });
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(title: const Text('Voice Screen')),
+                body: ListView(
+                  padding: const EdgeInsets.all(20),
+                  children: [
+                    Card(
+                      child: ListTile(
+                        leading: Icon(_a11y ? Icons.check_circle : Icons.error_outline,
+                            color: _a11y ? Colors.green : Colors.orange),
+                        title: const Text('Screen lock permission'),
+                        subtitle: Text(_a11y
+                            ? 'Accessibility service is on'
+                            : 'Turn on "Voice Screen" in Accessibility settings'),
+                        trailing: _a11y
+                            ? null
+                            : TextButton(
+                                onPressed: () => _ch.invokeMethod('openAccessibility'),
+                                child: const Text('Open')),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    TextField(
+                      controller: _keyCtrl,
+                      decoration: const InputDecoration(
+                        border: OutlineInputBorder(),
+                        labelText: 'Picovoice AccessKey',
+                        helperText: 'Free key from console.picovoice.ai',
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    const Text('Say "Computer" to turn the screen OFF.\n'
+                        'Say "Porcupine" to turn the screen ON.'),
+                    const SizedBox(height: 20),
+                    FilledButton.icon(
+                      onPressed: _listening ? _stop : _start,
+                      icon: Icon(_listening ? Icons.stop : Icons.mic),
+                      label: Text(_listening ? 'Stop listening' : 'Start listening'),
+                    ),
+                    const SizedBox(height: 12),
+                    Center(child: Text('Status: $_status')),
+                  ],
+                ),
+              );
+            }
+          }
+          EOF
+          M=android/app/src/main
+          find $M -name 'MainActivity.*' -delete
+          mkdir -p $M/kotlin/com/example/voice_screen $M/res/xml $M/res/values
+          cat > $M/kotlin/com/example/voice_screen/MainActivity.kt << 'EOF'
+          package com.example.voice_screen
+
+          import android.content.Intent
+          import android.provider.Settings
+          import androidx.core.content.ContextCompat
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "voice_screen")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "start" -> {
+                                  val key = call.argument<String>("key") ?: ""
+                                  val i = Intent(this, VoiceService::class.java).putExtra("key", key)
+                                  ContextCompat.startForegroundService(this, i)
+                                  result.success(true)
+                              }
+                              "stop" -> {
+                                  stopService(Intent(this, VoiceService::class.java))
+                                  result.success(true)
+                              }
+                              "accessibilityEnabled" ->
+                                  result.success(LockAccessibilityService.instance != null)
+                              "openAccessibility" -> {
+                                  startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                  result.success(true)
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+          }
+          EOF
+          cat > $M/kotlin/com/example/voice_screen/LockAccessibilityService.kt << 'EOF'
+          package com.example.voice_screen
+
+          import android.accessibilityservice.AccessibilityService
+          import android.view.accessibility.AccessibilityEvent
+
+          class LockAccessibilityService : AccessibilityService() {
+              companion object {
+                  @Volatile var instance: LockAccessibilityService? = null
+                  fun lockScreen(): Boolean =
+                      instance?.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) ?: false
+              }
+
+              override fun onServiceConnected() { instance = this }
+              override fun onUnbind(intent: android.content.Intent?): Boolean {
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+          }
+          EOF
+          cat > $M/kotlin/com/example/voice_screen/VoiceService.kt << 'EOF'
+          package com.example.voice_screen
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import ai.picovoice.porcupine.Porcupine
+          import ai.picovoice.porcupine.PorcupineManager
+          import ai.picovoice.porcupine.PorcupineManagerCallback
+
+          class VoiceService : Service() {
+              private var manager: PorcupineManager? = null
+              private var cpuLock: PowerManager.WakeLock? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val key = intent?.getStringExtra("key")
+                      ?: getSharedPreferences("vs", MODE_PRIVATE).getString("key", "") ?: ""
+                  getSharedPreferences("vs", MODE_PRIVATE).edit().putString("key", key).apply()
+
+                  startForegroundCompat()
+
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voicescreen:cpu")
+                      .apply { acquire() }
+
+                  try {
+                      manager?.delete()
+                      manager = PorcupineManager.Builder()
+                          .setAccessKey(key)
+                          .setKeywords(arrayOf(
+                              Porcupine.BuiltInKeyword.COMPUTER,
+                              Porcupine.BuiltInKeyword.PORCUPINE
+                          ))
+                          .build(applicationContext, PorcupineManagerCallback { index ->
+                              if (index == 0) screenOff() else screenOn()
+                          })
+                      manager?.start()
+                  } catch (e: Exception) {
+                      stopSelf()
+                  }
+                  return START_STICKY
+              }
+
+              @Suppress("DEPRECATION")
+              private fun screenOn() {
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  val wl = pm.newWakeLock(
+                      PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                          PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                          PowerManager.ON_AFTER_RELEASE,
+                      "voicescreen:screen"
+                  )
+                  wl.acquire(3000)
+              }
+
+              private fun screenOff() {
+                  LockAccessibilityService.lockScreen()
+              }
+
+              private fun startForegroundCompat() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      nm.createNotificationChannel(
+                          NotificationChannel("vs", "Voice listening", NotificationManager.IMPORTANCE_LOW)
+                      )
+                  }
+                  val n: Notification = Notification.Builder(this, "vs")
+                      .setContentTitle("Voice Screen is listening")
+                      .setContentText("Say Computer (off) or Porcupine (on)")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+
+              override fun onDestroy() {
+                  try { manager?.stop(); manager?.delete() } catch (_: Exception) {}
+                  cpuLock?.let { if (it.isHeld) it.release() }
+                  super.onDestroy()
+              }
+          }
+          EOF
+          cat > $M/res/xml/accessibility_config.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:description="@string/a11y_description"
+              android:notificationTimeout="100" />
+          EOF
+          cat > $M/res/values/voice_strings.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="a11y_description">Used only to lock the screen when you say your voice command. It does not read or collect any screen content.</string>
+          </resources>
+          EOF
+          cat > $M/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <application
+                  android:label="Voice Screen"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data
+                          android:name="io.flutter.embedding.android.NormalTheme"
+                          android:resource="@style/NormalTheme" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".VoiceService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+                  <service
+                      android:name=".LockAccessibilityService"
+                      android:exported="true"
+                      android:label="Voice Screen"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+                  <meta-data android:name="flutterEmbedding" android:value="2" />
+              </application>
+          </manifest>
+          EOF
+          cd android/app
+          if [ -f build.gradle.kts ]; then
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' build.gradle.kts
+            printf '\ndependencies {\n    implementation("ai.picovoice:porcupine-android:3.0.2")\n}\n' >> build.gradle.kts
+          else
+            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' build.gradle
+            printf "\ndependencies {\n    implementation 'ai.picovoice:porcupine-android:3.0.2'\n}\n" >> build.gradle
+          fi
+      - name: Build APK
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release
+      - name: Publish APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/app/outputs/flutter-apk/app-release.apk voice-screen.apk
+          gh release create "v${{ github.run_number }}" voice-screen.apk --title "Voice Screen v${{ github.run_number }}" --notes "Download voice-screen.apk and install it." --repo "${{ github.repository }}"
+          

@@ -57,7 +57,6 @@ jobs:
 
           class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             static const _ch = MethodChannel('voice_screen');
-            final _keyCtrl = TextEditingController();
             bool _listening = false;
             bool _a11y = false;
             String _status = 'Stopped';
@@ -72,7 +71,6 @@ jobs:
             @override
             void dispose() {
               WidgetsBinding.instance.removeObserver(this);
-              _keyCtrl.dispose();
               super.dispose();
             }
 
@@ -83,25 +81,27 @@ jobs:
 
             Future<void> _refresh() async {
               final ok = await _ch.invokeMethod<bool>('accessibilityEnabled') ?? false;
-              if (mounted) setState(() => _a11y = ok);
+              final run = await _ch.invokeMethod<bool>('running') ?? false;
+              if (mounted) {
+                setState(() {
+                  _a11y = ok;
+                  _listening = run;
+                  _status = run ? 'Listening' : 'Stopped';
+                });
+              }
             }
 
             Future<void> _start() async {
-              final key = _keyCtrl.text.trim();
-              if (key.isEmpty) {
-                setState(() => _status = 'Enter your Picovoice AccessKey first');
-                return;
-              }
               final mic = await Permission.microphone.request();
               await Permission.notification.request();
               if (!mic.isGranted) {
                 setState(() => _status = 'Microphone permission is required');
                 return;
               }
-              await _ch.invokeMethod('start', {'key': key});
+              await _ch.invokeMethod('start');
               setState(() {
                 _listening = true;
-                _status = 'Listening';
+                _status = 'Starting... first start can take up to 1 minute';
               });
             }
 
@@ -135,18 +135,9 @@ jobs:
                                 child: const Text('Open')),
                       ),
                     ),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: _keyCtrl,
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                        labelText: 'Picovoice AccessKey',
-                        helperText: 'Free key from console.picovoice.ai',
-                      ),
-                    ),
                     const SizedBox(height: 20),
-                    const Text('Say "Computer" to turn the screen OFF.\n'
-                        'Say "Porcupine" to turn the screen ON.'),
+                    const Text('Say "screen off" to turn the screen OFF.\n'
+                        'Say "screen on" to turn the screen ON.'),
                     const SizedBox(height: 20),
                     FilledButton.icon(
                       onPressed: _listening ? _stop : _start,
@@ -163,7 +154,9 @@ jobs:
           EOF
           M=android/app/src/main
           find $M -name 'MainActivity.*' -delete
-          mkdir -p $M/kotlin/com/example/voice_screen $M/res/xml $M/res/values
+          mkdir -p $M/kotlin/com/example/voice_screen $M/res/xml $M/res/values $M/assets
+          curl -fL -o $M/assets/model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -tq $M/assets/model.zip
           cat > $M/kotlin/com/example/voice_screen/MainActivity.kt << 'EOF'
           package com.example.voice_screen
 
@@ -181,15 +174,15 @@ jobs:
                       .setMethodCallHandler { call, result ->
                           when (call.method) {
                               "start" -> {
-                                  val key = call.argument<String>("key") ?: ""
-                                  val i = Intent(this, VoiceService::class.java).putExtra("key", key)
-                                  ContextCompat.startForegroundService(this, i)
+                                  ContextCompat.startForegroundService(
+                                      this, Intent(this, VoiceService::class.java))
                                   result.success(true)
                               }
                               "stop" -> {
                                   stopService(Intent(this, VoiceService::class.java))
                                   result.success(true)
                               }
+                              "running" -> result.success(VoiceService.running)
                               "accessibilityEnabled" ->
                                   result.success(LockAccessibilityService.instance != null)
                               "openAccessibility" -> {
@@ -237,44 +230,95 @@ jobs:
           import android.os.Build
           import android.os.IBinder
           import android.os.PowerManager
-          import ai.picovoice.porcupine.Porcupine
-          import ai.picovoice.porcupine.PorcupineManager
-          import ai.picovoice.porcupine.PorcupineManagerCallback
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import org.vosk.android.RecognitionListener
+          import org.vosk.android.SpeechService
+          import java.io.File
+          import java.util.zip.ZipInputStream
 
-          class VoiceService : Service() {
-              private var manager: PorcupineManager? = null
+          class VoiceService : Service(), RecognitionListener {
+              companion object {
+                  @Volatile var running = false
+                  private const val RATE = 16000.0f
+              }
+
+              private var model: Model? = null
+              private var speech: SpeechService? = null
               private var cpuLock: PowerManager.WakeLock? = null
+              @Volatile private var stopped = false
+              private var lastAction = 0L
 
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  val key = intent?.getStringExtra("key")
-                      ?: getSharedPreferences("vs", MODE_PRIVATE).getString("key", "") ?: ""
-                  getSharedPreferences("vs", MODE_PRIVATE).edit().putString("key", key).apply()
-
+                  running = true
+                  stopped = false
                   startForegroundCompat()
-
                   val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                  cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voicescreen:cpu")
-                      .apply { acquire() }
-
-                  try {
-                      manager?.delete()
-                      manager = PorcupineManager.Builder()
-                          .setAccessKey(key)
-                          .setKeywords(arrayOf(
-                              Porcupine.BuiltInKeyword.COMPUTER,
-                              Porcupine.BuiltInKeyword.PORCUPINE
-                          ))
-                          .build(applicationContext, PorcupineManagerCallback { index ->
-                              if (index == 0) screenOff() else screenOn()
-                          })
-                      manager?.start()
-                  } catch (e: Exception) {
-                      stopSelf()
+                  if (cpuLock == null) {
+                      cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voicescreen:cpu")
+                          .apply { acquire() }
                   }
+                  Thread {
+                      try {
+                          val dir = prepareModel()
+                          if (stopped) return@Thread
+                          model = Model(dir.absolutePath)
+                          val rec = Recognizer(model, RATE,
+                              "[\"screen off\", \"screen on\", \"[unk]\"]")
+                          speech = SpeechService(rec, RATE)
+                          speech?.startListening(this)
+                      } catch (e: Exception) {
+                          stopSelf()
+                      }
+                  }.start()
                   return START_STICKY
               }
+
+              private fun prepareModel(): File {
+                  val root = File(filesDir, "vosk")
+                  val marker = File(root, "done")
+                  if (!marker.exists()) {
+                      root.deleteRecursively()
+                      root.mkdirs()
+                      val rootPath = root.canonicalPath
+                      ZipInputStream(assets.open("model.zip").buffered()).use { zin ->
+                          var e = zin.nextEntry
+                          while (e != null) {
+                              val out = File(root, e.name)
+                              if (!out.canonicalPath.startsWith(rootPath)) throw Exception("bad zip")
+                              if (e.isDirectory) out.mkdirs() else {
+                                  out.parentFile?.mkdirs()
+                                  out.outputStream().use { zin.copyTo(it) }
+                              }
+                              e = zin.nextEntry
+                          }
+                      }
+                      marker.writeText("ok")
+                  }
+                  return root.listFiles()!!.first { it.isDirectory }
+              }
+
+              private fun handle(json: String?, key: String) {
+                  val text = try { JSONObject(json ?: return).optString(key) } catch (e: Exception) { return }
+                  val now = System.currentTimeMillis()
+                  if (now - lastAction < 2500) return
+                  if (text.contains("screen off")) {
+                      lastAction = now
+                      LockAccessibilityService.lockScreen()
+                  } else if (text.contains("screen on")) {
+                      lastAction = now
+                      screenOn()
+                  }
+              }
+
+              override fun onPartialResult(hypothesis: String?) = handle(hypothesis, "partial")
+              override fun onResult(hypothesis: String?) = handle(hypothesis, "text")
+              override fun onFinalResult(hypothesis: String?) {}
+              override fun onError(exception: Exception?) {}
+              override fun onTimeout() {}
 
               @Suppress("DEPRECATION")
               private fun screenOn() {
@@ -288,10 +332,6 @@ jobs:
                   wl.acquire(3000)
               }
 
-              private fun screenOff() {
-                  LockAccessibilityService.lockScreen()
-              }
-
               private fun startForegroundCompat() {
                   val nm = getSystemService(NotificationManager::class.java)
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -301,7 +341,7 @@ jobs:
                   }
                   val n: Notification = Notification.Builder(this, "vs")
                       .setContentTitle("Voice Screen is listening")
-                      .setContentText("Say Computer (off) or Porcupine (on)")
+                      .setContentText("Say screen off or screen on")
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                       .setOngoing(true)
                       .build()
@@ -313,8 +353,12 @@ jobs:
               }
 
               override fun onDestroy() {
-                  try { manager?.stop(); manager?.delete() } catch (_: Exception) {}
+                  stopped = true
+                  running = false
+                  try { speech?.stop(); speech?.shutdown() } catch (_: Exception) {}
+                  try { model?.close() } catch (_: Exception) {}
                   cpuLock?.let { if (it.isHeld) it.release() }
+                  cpuLock = null
                   super.onDestroy()
               }
           }
@@ -383,10 +427,10 @@ jobs:
           cd android/app
           if [ -f build.gradle.kts ]; then
             sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' build.gradle.kts
-            printf '\ndependencies {\n    implementation("ai.picovoice:porcupine-android:3.0.2")\n}\n' >> build.gradle.kts
+            printf '\ndependencies {\n    implementation("net.java.dev.jna:jna:5.13.0@aar")\n    implementation("com.alphacephei:vosk-android:0.3.47")\n}\n' >> build.gradle.kts
           else
             sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' build.gradle
-            printf "\ndependencies {\n    implementation 'ai.picovoice:porcupine-android:3.0.2'\n}\n" >> build.gradle
+            printf "\ndependencies {\n    implementation 'net.java.dev.jna:jna:5.13.0@aar'\n    implementation 'com.alphacephei:vosk-android:0.3.47'\n}\n" >> build.gradle
           fi
       - name: Build APK
         working-directory: app
@@ -398,5 +442,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp app/build/app/outputs/flutter-apk/app-release.apk voice-screen.apk
-          gh release create "v${{ github.run_number }}" voice-screen.apk --title "Voice Screen v${{ github.run_number }}" --notes "Download voice-screen.apk and install it." --repo "${{ github.repository }}"
-          
+          gh release create "v${{ github.run_number }}" voice-screen.apk --title "Voice Screen v${{ github.run_number }}" --notes "Download voice-screen
